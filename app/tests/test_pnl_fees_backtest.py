@@ -160,6 +160,45 @@ def test_crash_liquidation_reduces_btc():
     assert result["btc_liquidated"] > 0
 
 
+def test_pool_lookup_uses_matching_fee_tier_without_rescanning():
+    from app.engines.backtesting_engine import _pool_for_day
+
+    frame = _synthetic_market(days=5)
+    day = date(2024, 1, 3)
+    frame.uniswap_days = pd.DataFrame(
+        [
+            {"bar_date": day, "pair": "ETH/USDC", "fee_tier": 0.0005, "volume_usd": 1000, "fees_usd": 1, "liquidity": 10, "tvl_usd": 100, "label": "HISTORICAL"},
+            {"bar_date": day, "pair": "ETH/USDC", "fee_tier": 0.003, "volume_usd": 2000, "fees_usd": 6, "liquidity": 20, "tvl_usd": 200, "label": "HISTORICAL"},
+        ]
+    )
+    matched = _pool_for_day(frame, day, "ETH/USDC", 0.003)
+    missing = _pool_for_day(frame, day, "ETH/USDC", 0.01)
+    assert matched is not None
+    assert matched["fees_usd"] == 6
+    assert missing is None
+    assert getattr(frame, "_lookups_ready", False) is True
+
+
+def test_loop_impermanent_loss_includes_later_deposits():
+    frame = _synthetic_market(days=40, btc_path="up")
+    cfg = dict(duration_days=30, ltv=0.15, simulated_lp_apr=0.20, loop_max_iterations=4, gas_entry_usd=0, gas_exit_usd=0)
+    looped = run_backtest(frame, BacktestConfig(strategy="LOOP", **cfg))
+    single = run_backtest(frame, BacktestConfig(strategy="SINGLE", **cfg))
+    assert looped["loops_done"] > 1
+    assert float(looped["impermanent_loss"]["holding_strategy_value"]) > float(
+        single["impermanent_loss"]["holding_strategy_value"]
+    )
+
+
+def test_entry_gas_reduces_final_equity():
+    frame = _synthetic_market(days=20, btc_path="flat")
+    cheap = run_backtest(frame, BacktestConfig(strategy="SINGLE", duration_days=15, gas_entry_usd=0, gas_exit_usd=0))
+    costly = run_backtest(frame, BacktestConfig(strategy="SINGLE", duration_days=15, gas_entry_usd=50, gas_exit_usd=0))
+    assert costly["end_equity"] < cheap["end_equity"]
+    assert abs((cheap["end_equity"] - costly["end_equity"]) - 50) < 1.0
+    assert costly["pnl"]["gas_and_swap_costs"] >= 50
+
+
 def test_backtest_single_date_uses_previous_day():
     frame = _synthetic_market(days=40)
     chosen = date(2024, 1, 15)

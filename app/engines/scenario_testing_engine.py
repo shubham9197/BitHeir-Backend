@@ -312,7 +312,7 @@ def _summarize(
         "aave_interest": result.get("accrued_interest"),
         "uniswap_fees_earned": result.get("fees_earned"),
         "impermanent_loss": il.get("impermanent_loss_usd"),
-        "gas_and_swap_costs": float(pnl.get("gas_and_swap_costs") or 0.0) + float(pnl.get("other_costs") or 0.0),
+        "gas_and_swap_costs": float(pnl.get("gas_and_swap_costs") or pnl.get("other_costs") or 0.0),
         "platform_fee": pnl.get("platform_fee"),
         "final_lp_position_value": exit_info.get("unrealized_lp_value_before_exit") or pnl.get("lp_principal_value"),
         "outstanding_debt": exit_info.get("remaining_debt", result.get("principal")),

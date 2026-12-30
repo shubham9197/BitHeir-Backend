@@ -142,17 +142,56 @@ def _slice_market(frame: MarketFrame, config: BacktestConfig) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def _prepare_lookups(frame: MarketFrame) -> None:
+    """Index stored Aave and Uniswap rows once. Daily backtests reuse this map."""
+    if getattr(frame, "_lookups_ready", False):
+        return
+
+    apy_lookup: dict[date, tuple[float, str]] = {}
+    if frame.aave_rates is not None and not frame.aave_rates.empty:
+        for row in frame.aave_rates.itertuples(index=False):
+            day = _to_date(getattr(row, "bar_date"))
+            label = str(getattr(row, "label", "HISTORICAL") or "HISTORICAL")
+            current = apy_lookup.get(day)
+            if current is None or (label == "HISTORICAL" and current[1] != "HISTORICAL"):
+                apy_lookup[day] = (float(getattr(row, "variable_borrow_apy")), label)
+
+    pool_lookup: dict[tuple[date, str, float | None], dict[str, Any]] = {}
+    pool_days: dict[date, list[dict[str, Any]]] = {}
+    if frame.uniswap_days is not None and not frame.uniswap_days.empty:
+        has_pair = "pair" in frame.uniswap_days.columns
+        has_tier = "fee_tier" in frame.uniswap_days.columns
+        for row in frame.uniswap_days.itertuples(index=False):
+            day = _to_date(getattr(row, "bar_date"))
+            pair = str(getattr(row, "pair", "") or "") if has_pair else ""
+            raw_tier = getattr(row, "fee_tier", None) if has_tier else None
+            tier = None if raw_tier is None or (isinstance(raw_tier, float) and pd.isna(raw_tier)) else round(float(raw_tier), 6)
+            item = {
+                "volume_usd": float(getattr(row, "volume_usd", 0.0) or 0.0),
+                "liquidity": float(getattr(row, "liquidity", 0.0) or 0.0),
+                "fees_usd": float(getattr(row, "fees_usd", 0.0) or 0.0),
+                "tvl_usd": float(getattr(row, "tvl_usd", 0.0) or 0.0),
+                "fee_tier": float(tier if tier is not None else 0.0),
+                "label": str(getattr(row, "label", "HISTORICAL") or "HISTORICAL"),
+                "pair": pair,
+                "has_tier": has_tier,
+            }
+            pool_days.setdefault(day, []).append(item)
+            key = (day, pair, tier)
+            pool_lookup.setdefault(key, item)
+
+    frame._apy_lookup = apy_lookup  # type: ignore[attr-defined]
+    frame._pool_lookup = pool_lookup  # type: ignore[attr-defined]
+    frame._pool_days = pool_days  # type: ignore[attr-defined]
+    frame._lookups_ready = True  # type: ignore[attr-defined]
+
+
 def _apy_for_day(frame: MarketFrame, config: BacktestConfig, day: date) -> tuple[float, str]:
-    if config.use_historical_apy and frame.aave_rates is not None and not frame.aave_rates.empty:
-        rates = frame.aave_rates.copy()
-        rates["bar_date"] = pd.to_datetime(rates["bar_date"]).dt.date
-        match = rates[rates["bar_date"] == day]
-        if not match.empty:
-            historical = match[match["label"] == "HISTORICAL"] if "label" in match.columns else match
-            row = historical.iloc[0] if not historical.empty else match.iloc[0]
-            label = str(row.get("label", "HISTORICAL"))
-            if label == "HISTORICAL":
-                return float(row["variable_borrow_apy"]), "HISTORICAL"
+    if config.use_historical_apy:
+        _prepare_lookups(frame)
+        found = getattr(frame, "_apy_lookup", {}).get(day)
+        if found and found[1] == "HISTORICAL":
+            return float(found[0]), "HISTORICAL"
     return float(config.fixed_borrow_apy), "ASSUMED"
 
 
@@ -161,31 +200,23 @@ def _pool_for_day(frame: MarketFrame, day: date, pair: str, fee_tier: float) -> 
         return None
     if day < UNISWAP_V3_LAUNCH:
         return None
-    pool = frame.uniswap_days.copy()
-    pool["bar_date"] = pd.to_datetime(pool["bar_date"]).dt.date
-    match = pool[pool["bar_date"] == day]
-    if "pair" in pool.columns:
-        pair_match = match[match["pair"] == pair]
-        if not pair_match.empty:
-            match = pair_match
-    if "fee_tier" in pool.columns:
-        tier_match = match[match["fee_tier"].astype(float).round(6) == round(float(fee_tier), 6)]
-        if not tier_match.empty:
-            match = tier_match
-        elif not match.empty:
+    _prepare_lookups(frame)
+    wanted_tier = round(float(fee_tier), 6)
+    indexed = getattr(frame, "_pool_lookup", {})
+    exact = indexed.get((day, pair, wanted_tier))
+    if exact:
+        return exact
+    day_rows = getattr(frame, "_pool_days", {}).get(day) or []
+    if not day_rows:
+        return None
+    pair_rows = [row for row in day_rows if row.get("pair") == pair] or day_rows
+    if pair_rows and pair_rows[0].get("has_tier"):
+        tier_rows = [row for row in pair_rows if round(float(row.get("fee_tier") or 0.0), 6) == wanted_tier]
+        if not tier_rows:
             # Do not apply a 0.30% fee to a 0.05% pool. Missing tier data is unusable.
             return None
-    if match.empty:
-        return None
-    row = match.iloc[0]
-    return {
-        "volume_usd": float(row.get("volume_usd", 0.0) or 0.0),
-        "liquidity": float(row.get("liquidity", 0.0) or 0.0),
-        "fees_usd": float(row.get("fees_usd", 0.0) or 0.0),
-        "tvl_usd": float(row.get("tvl_usd", 0.0) or 0.0),
-        "fee_tier": float(row.get("fee_tier", fee_tier) or fee_tier),
-        "label": str(row.get("label", "HISTORICAL")),
-    }
+        return tier_rows[0]
+    return pair_rows[0]
 
 
 def _volatile_price(row: pd.Series, pair: str) -> float:
@@ -297,6 +328,8 @@ def run_levered_strategy(
     initial_collateral = collateral_value(btc_qty, start_btc)
     initial_lp_amount0 = float(lp["amount0"])
     initial_lp_amount1 = float(lp["amount1"])
+    deposited_token0 = initial_lp_amount0
+    deposited_token1 = initial_lp_amount1
 
     for i, row in df.iterrows():
         day = row["bar_date"]
@@ -367,6 +400,8 @@ def run_levered_strategy(
                     liquidity += float(extra_lp["liquidity"])
                     leftover0 += float(extra_lp["leftover_token0"])
                     leftover_usdc += float(extra_lp["leftover_usdc"])
+                    deposited_token0 += float(extra_lp["amount0"])
+                    deposited_token1 += float(extra_lp["amount1"])
                     swap_costs += float(extra_lp["swap_cost"])
                     gas_costs += config.gas_entry_usd
                     loops_done += 1
@@ -396,7 +431,7 @@ def run_levered_strategy(
             hf = health_factor(coll, config.liquidation_threshold, debt)
             liquidation_guard += 1
         lp_value = float(pos["principal_value"]) + leftover0 * vol_price + leftover_usdc
-        equity = coll + lp_value + cash_fees + cash - debt
+        equity = coll + lp_value + cash_fees + cash - debt - gas_costs
         equity_path.append(equity)
         curve.append(
             {
@@ -448,8 +483,8 @@ def run_levered_strategy(
     )
     il = concentrated_impermanent_loss(
         liquidity,
-        initial_lp_amount0,
-        initial_lp_amount1,
+        deposited_token0,
+        deposited_token1,
         start_vol,
         last_vol,
         lower,
@@ -463,6 +498,9 @@ def run_levered_strategy(
     if not released:
         # Collateral still locked; equity includes collateral minus remaining debt plus any unpaid shortfall context.
         end_equity = end_coll + cash_back - remaining_debt
+    # Exit gas and the platform fee are already removed from exit proceeds.
+    # Entry gas is paid separately and must also reduce the final wallet result.
+    end_equity -= gas_costs
 
     pnl = compute_profit_loss(
         initial_collateral_value=initial_collateral,
@@ -560,6 +598,7 @@ def run_levered_strategy(
 
 
 def run_backtest(frame: MarketFrame, config: BacktestConfig) -> dict[str, Any]:
+    _prepare_lookups(frame)
     df = _slice_market(frame, config)
     regimes = classify_regimes(df.set_index("bar_date")["btc_close"])
     if config.strategy == "HOLD":
