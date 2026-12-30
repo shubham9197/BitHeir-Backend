@@ -11,6 +11,7 @@ from pymongo.database import Database
 
 from app.database import get_db, next_id
 from app.engines.backtesting_engine import MarketFrame, run_strategy_comparison
+from app.engines.client_report_engine import run_client_report
 from app.engines.scenario_testing_engine import run_scenario_lab
 from app.engines.stress_engine import apply_stress, baseline_from_inputs, run_standard_stress_grid
 from app.schemas import ScenarioLabRequest, ScenarioSaveRequest, SimulationRequest, StressRequest
@@ -36,6 +37,24 @@ def compare(req: SimulationRequest, db: Database = Depends(get_db)) -> dict:
             uniswap_label=market["uniswap_label"],
         )
         return run_strategy_comparison(frame, _config_from_request(req))
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/client-report")
+def client_report(req: ScenarioLabRequest, db: Database = Depends(get_db)) -> dict:
+    try:
+        market = collector.market_frame(db)
+        frame = MarketFrame(
+            bars=market["bars"],
+            aave_rates=market["aave_rates"],
+            uniswap_days=market["uniswap_days"],
+            price_source=market["price_source"],
+            price_label=market["price_label"],
+            aave_label=market["aave_label"],
+            uniswap_label=market["uniswap_label"],
+        )
+        return run_client_report(frame, btc_quantity=req.btc_quantity)
     except (ValidationError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
 

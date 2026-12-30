@@ -221,6 +221,7 @@ def estimate_fee_income(
     position_value: float | None = None,
     data_available: bool = False,
     pool_tvl_usd: float | None = None,
+    pool_fees_usd: float | None = None,
 ) -> dict[str, float | str | bool]:
     """Estimate LP fee income.
 
@@ -248,7 +249,13 @@ def estimate_fee_income(
         else:
             share = min(1.0, safe_div(float(position_value or 0.0), float(pool_tvl_usd or 0.0)))
             method = "POOL_TVL_SHARE"
-        fees = pool_volume_usd * fee_tier * share
+        # Prefer the pool's actual collected fees. Multiplying volume by a
+        # different fee tier than the stored pool overstates income.
+        if pool_fees_usd is not None and pool_fees_usd >= 0:
+            fees = float(pool_fees_usd) * share
+            method = "POOL_FEES_SHARE"
+        else:
+            fees = pool_volume_usd * fee_tier * share
         return {
             "fees_usd": fees,
             "liquidity_share": share,

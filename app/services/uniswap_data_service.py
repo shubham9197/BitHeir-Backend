@@ -64,8 +64,8 @@ class UniswapDataService:
             f"{settings.the_graph_api_key}/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"
         )
         query = """
-        query PoolDays($pool: String!, $first: Int!) {
-          poolDayDatas(first: $first, orderBy: date, orderDirection: desc,
+        query PoolDays($pool: String!, $first: Int!, $skip: Int!) {
+          poolDayDatas(first: $first, skip: $skip, orderBy: date, orderDirection: desc,
             where: { pool: $pool }) {
             date
             volumeUSD
@@ -78,28 +78,50 @@ class UniswapDataService:
           }
         }
         """
-        payload = post_json(url, {"query": query, "variables": {"pool": pool_address.lower(), "first": first}})
-        if payload.get("errors"):
-            raise DataFetchError(str(payload["errors"]))
-        days = payload.get("data", {}).get("poolDayDatas") or []
         rows = []
-        for item in days:
-            bar_date = datetime.utcfromtimestamp(int(item["date"])).date()
-            if bar_date < UNISWAP_V3_LAUNCH:
-                continue
-            rows.append(
-                {
-                    "bar_date": bar_date,
-                    "volume_usd": float(item.get("volumeUSD") or 0.0),
-                    "tvl_usd": float(item.get("tvlUSD") or 0.0),
-                    "fees_usd": float(item.get("feesUSD") or 0.0),
-                    "liquidity": float(item.get("liquidity") or 0.0),
-                    "tx_count": int(item.get("txCount") or 0),
-                    "token0_price": float(item["token0Price"]) if item.get("token0Price") else None,
-                    "token1_price": float(item["token1Price"]) if item.get("token1Price") else None,
-                }
+        skip = 0
+        while skip < 5000:
+            payload = post_json(
+                url,
+                {"query": query, "variables": {"pool": pool_address.lower(), "first": first, "skip": skip}},
             )
+            if payload.get("errors"):
+                raise DataFetchError(str(payload["errors"]))
+            days = payload.get("data", {}).get("poolDayDatas") or []
+            if not days:
+                break
+            for item in days:
+                bar_date = datetime.utcfromtimestamp(int(item["date"])).date()
+                if bar_date < UNISWAP_V3_LAUNCH:
+                    continue
+                rows.append(
+                    {
+                        "bar_date": bar_date,
+                        "volume_usd": float(item.get("volumeUSD") or 0.0),
+                        "tvl_usd": float(item.get("tvlUSD") or 0.0),
+                        "fees_usd": float(item.get("feesUSD") or 0.0),
+                        "liquidity": float(item.get("liquidity") or 0.0),
+                        "tx_count": int(item.get("txCount") or 0),
+                        "token0_price": float(item["token0Price"]) if item.get("token0Price") else None,
+                        "token1_price": float(item["token1Price"]) if item.get("token1Price") else None,
+                    }
+                )
+            if len(days) < first:
+                break
+            skip += first
         return rows
+
+    def collect_all_pools(self, db: Database) -> dict[str, Any]:
+        results = []
+        for pair, networks in POOLS.items():
+            for network in networks:
+                results.append(self.collect(db, pair=pair, network=network))
+        updated = [row for row in results if row.get("status") == "updated"]
+        return {
+            "status": "updated" if updated else "unavailable",
+            "pools": results,
+            "label": "HISTORICAL" if updated else "SIMULATED",
+        }
 
     def collect(self, db: Database, pair: str = "ETH/USDC", network: str = "ethereum") -> dict[str, Any]:
         catalog = POOLS.get(pair, {}).get(network) or POOLS.get(pair, {}).get("ethereum")

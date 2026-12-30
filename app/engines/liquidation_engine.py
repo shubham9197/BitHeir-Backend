@@ -142,6 +142,56 @@ def liquidation_snapshot(
     }
 
 
+def apply_liquidation(
+    btc_quantity: float,
+    btc_price: float,
+    principal: float,
+    accrued_interest: float,
+    liquidation_threshold: float,
+    liquidation_bonus: float = 0.05,
+) -> dict[str, float | bool]:
+    """Seize BTC and repay part of the loan when health factor is at or below 1.
+
+    Aave normally lets a liquidator repay up to 50% of the debt. If health
+    factor is below 0.95, the full debt can be repaid. The liquidator receives
+    BTC worth the repaid debt plus the liquidation bonus.
+    """
+    require_positive("btc_quantity", btc_quantity, allow_zero=True)
+    require_positive("btc_price", btc_price)
+    debt = max(0.0, principal + accrued_interest)
+    coll = collateral_value(btc_quantity, btc_price)
+    hf = health_factor(coll, liquidation_threshold, debt)
+    if hf > 1.0 or debt <= 0 or btc_quantity <= 0:
+        return {
+            "liquidated": False,
+            "btc_quantity": float(btc_quantity),
+            "principal": float(principal),
+            "accrued_interest": float(accrued_interest),
+            "debt": debt,
+            "btc_seized": 0.0,
+            "debt_repaid": 0.0,
+            "health_factor": hf if hf != float("inf") else 0.0,
+        }
+
+    close_factor = 1.0 if hf < 0.95 else 0.5
+    debt_repaid = debt * close_factor
+    seized_usd = min(coll, debt_repaid * (1.0 + liquidation_bonus))
+    btc_seized = min(btc_quantity, seized_usd / btc_price if btc_price else 0.0)
+    remaining_debt = max(0.0, debt - debt_repaid)
+    remaining_ratio = remaining_debt / debt if debt else 0.0
+    return {
+        "liquidated": True,
+        "btc_quantity": max(0.0, btc_quantity - btc_seized),
+        "principal": max(0.0, principal * remaining_ratio),
+        "accrued_interest": max(0.0, accrued_interest * remaining_ratio),
+        "debt": remaining_debt,
+        "btc_seized": btc_seized,
+        "debt_repaid": debt_repaid,
+        "health_factor": hf,
+        "close_factor": close_factor,
+    }
+
+
 def stress_btc_moves(
     btc_quantity: float,
     btc_price: float,

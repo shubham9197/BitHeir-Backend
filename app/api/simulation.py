@@ -73,8 +73,10 @@ def _config_from_request(req: SimulationRequest) -> BacktestConfig:
 
 
 @router.post("/snapshot")
-def snapshot(req: SnapshotRequest) -> dict:
+def snapshot(req: SnapshotRequest, db: Database = Depends(get_db)) -> dict:
     try:
+        historical_apy = AaveDataService().latest_historical_apy(db)
+        borrow_apy = historical_apy if historical_apy is not None else req.borrow_apy
         borrow = validate_borrow(
             req.btc_quantity,
             req.btc_price,
@@ -84,7 +86,9 @@ def snapshot(req: SnapshotRequest) -> dict:
             req.borrow_amount,
         )
         loan = float(borrow["actual_loan_amount"])
-        interest = accrue_interest(loan, req.borrow_apy, req.duration_days)
+        interest = accrue_interest(loan, borrow_apy, req.duration_days)
+        interest["apy"] = borrow_apy
+        interest["label"] = "HISTORICAL" if historical_apy is not None else "ASSUMED"
         debt = float(interest["total_outstanding_debt"])
         coll = collateral_snapshot(req.btc_quantity, req.btc_price, req.btc_price, debt)
         liq = liquidation_snapshot(req.btc_quantity, req.btc_price, debt, req.liquidation_threshold)
@@ -119,6 +123,8 @@ def snapshot(req: SnapshotRequest) -> dict:
             accrued_interest=float(interest["accrued_interest"]),
             lp_principal_value=float(valued["principal_value"]),
             fees_earned=float(fees["fees_usd"]),
+            leftover_usdc=float(lp["leftover_usdc"]),
+            leftover_volatile_value=float(lp["leftover_token0"]) * req.eth_price,
             gas_costs=req.gas_entry_usd + req.gas_exit_usd,
             swap_costs=float(lp["swap_cost"]),
             platform_fee_model=req.platform_fee_model,

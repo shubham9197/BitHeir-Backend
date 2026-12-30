@@ -58,6 +58,20 @@ def test_raw_subgraph_liquidity_does_not_zero_out_fees():
     assert abs(raw["fees_usd"] - human["fees_usd"]) < 1e-9
 
 
+def test_pool_fee_share_uses_actual_pool_fees_not_a_higher_tier():
+    share_fees = estimate_fee_income(
+        10,
+        1000,
+        1_000_000,
+        0.003,
+        True,
+        data_available=True,
+        pool_fees_usd=500,
+    )
+    assert abs(share_fees["fees_usd"] - 5.0) < 1e-9
+    assert share_fees["method"] == "POOL_FEES_SHARE"
+
+
 def test_simulated_fees_are_labelled():
     fees = estimate_fee_income(10, 0, 0, 0.003, True, days=365, simulated_apr=0.08, position_value=10_000)
     assert fees["label"] == "SIMULATED"

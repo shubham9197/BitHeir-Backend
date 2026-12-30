@@ -1,6 +1,7 @@
 from app.engines.aave_interest_engine import accrue_interest, accrue_interest_series, outstanding_debt
 from app.engines.liquidation_engine import (
     additional_collateral_required,
+    apply_liquidation,
     health_factor,
     liquidation_price,
     liquidation_snapshot,
@@ -84,3 +85,10 @@ def test_snapshot_alert_on_crash():
     snap = liquidation_snapshot(1.0, 15_000, 15_000, 0.78)
     assert snap["liquidatable"] is True
     assert snap["alert"] is True
+
+
+def test_liquidation_seizes_btc_and_reduces_debt():
+    result = apply_liquidation(1.0, 15_000, 15_000, 0.0, 0.78, 0.05)
+    assert result["liquidated"] is True
+    assert result["btc_quantity"] < 1.0
+    assert result["debt"] < 15_000

@@ -28,7 +28,7 @@ class DataCollector:
     def collect_all(self, db: Database, years: int = 10, force: bool = False) -> dict[str, Any]:
         btc = self.btc.collect(db, years=years, force=force)
         eth = self.eth.collect(db, years=years, force=force)
-        uni = self.uniswap.collect(db)
+        uni = self.uniswap.collect_all_pools(db)
         aave = self.aave.collect(db)
         if btc.get("status") == "failed":
             if db.price_bars.count_documents({"asset": "BTC", "label": "HISTORICAL"}):
@@ -175,6 +175,7 @@ class DataCollector:
                     "fees_usd": r.get("fees_usd", 0.0),
                     "liquidity": r.get("liquidity", 0.0),
                     "pair": r.get("pair"),
+                    "fee_tier": r.get("fee_tier"),
                     "label": r.get("label"),
                 }
                 for r in uni

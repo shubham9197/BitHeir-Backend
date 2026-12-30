@@ -17,7 +17,7 @@ from app.engines.borrowing_engine import validate_borrow
 from app.engines.collateral_engine import collateral_value, current_ltv
 from app.engines.exit_engine import simulate_exit
 from app.engines.impermanent_loss_engine import concentrated_impermanent_loss
-from app.engines.liquidation_engine import health_factor, liquidation_snapshot, risk_level
+from app.engines.liquidation_engine import apply_liquidation, health_factor, liquidation_snapshot, risk_level
 from app.engines.platform_fee_engine import compute_platform_fee, eligible_net_profit
 from app.engines.profit_loss_engine import compute_profit_loss
 from app.engines.uniswap_lp_engine import (
@@ -47,7 +47,7 @@ class BacktestConfig:
     end_date: date | None = None
     interest_method: str = "daily_compound"
     fixed_borrow_apy: float = 0.05
-    use_historical_apy: bool = False
+    use_historical_apy: bool = True
     pool_pair: str = "ETH/USDC"
     fee_tier: float = 0.003
     range_width_pct: float = 0.20
@@ -63,9 +63,9 @@ class BacktestConfig:
     simulated_lp_apr: float = 0.08
     strategy: StrategyName = "SINGLE"
     reinvest_pct: float = 0.50
-    loop_max_iterations: int = 3
+    loop_max_iterations: int = 8
     loop_min_health_factor: float = 2.0
-    loop_max_ltv: float = 0.35
+    loop_max_ltv: float = 0.50
     network: str = "ethereum"
     aave_market: str = "aave-v3-ethereum"
     collateral_token: str = "WBTC"
@@ -148,11 +148,15 @@ def _apy_for_day(frame: MarketFrame, config: BacktestConfig, day: date) -> tuple
         rates["bar_date"] = pd.to_datetime(rates["bar_date"]).dt.date
         match = rates[rates["bar_date"] == day]
         if not match.empty:
-            return float(match.iloc[0]["variable_borrow_apy"]), str(match.iloc[0].get("label", "HISTORICAL"))
+            historical = match[match["label"] == "HISTORICAL"] if "label" in match.columns else match
+            row = historical.iloc[0] if not historical.empty else match.iloc[0]
+            label = str(row.get("label", "HISTORICAL"))
+            if label == "HISTORICAL":
+                return float(row["variable_borrow_apy"]), "HISTORICAL"
     return float(config.fixed_borrow_apy), "ASSUMED"
 
 
-def _pool_for_day(frame: MarketFrame, day: date) -> dict[str, Any] | None:
+def _pool_for_day(frame: MarketFrame, day: date, pair: str, fee_tier: float) -> dict[str, Any] | None:
     if frame.uniswap_days is None or frame.uniswap_days.empty:
         return None
     if day < UNISWAP_V3_LAUNCH:
@@ -160,6 +164,17 @@ def _pool_for_day(frame: MarketFrame, day: date) -> dict[str, Any] | None:
     pool = frame.uniswap_days.copy()
     pool["bar_date"] = pd.to_datetime(pool["bar_date"]).dt.date
     match = pool[pool["bar_date"] == day]
+    if "pair" in pool.columns:
+        pair_match = match[match["pair"] == pair]
+        if not pair_match.empty:
+            match = pair_match
+    if "fee_tier" in pool.columns:
+        tier_match = match[match["fee_tier"].astype(float).round(6) == round(float(fee_tier), 6)]
+        if not tier_match.empty:
+            match = tier_match
+        elif not match.empty:
+            # Do not apply a 0.30% fee to a 0.05% pool. Missing tier data is unusable.
+            return None
     if match.empty:
         return None
     row = match.iloc[0]
@@ -168,6 +183,7 @@ def _pool_for_day(frame: MarketFrame, day: date) -> dict[str, Any] | None:
         "liquidity": float(row.get("liquidity", 0.0) or 0.0),
         "fees_usd": float(row.get("fees_usd", 0.0) or 0.0),
         "tvl_usd": float(row.get("tvl_usd", 0.0) or 0.0),
+        "fee_tier": float(row.get("fee_tier", fee_tier) or fee_tier),
         "label": str(row.get("label", "HISTORICAL")),
     }
 
@@ -211,6 +227,10 @@ def run_hold(df: pd.DataFrame, config: BacktestConfig) -> dict[str, Any]:
         "sharpe": sharpe_ratio(daily_rets),
         "liquidation_events": 0,
         "net_profit_loss": end_value - start_value,
+        "fees_earned": 0.0,
+        "accrued_interest": 0.0,
+        "final_btc_quantity": qty,
+        "final_btc_after_loan": qty,
         "curve": curve,
         "notes": "HOLD keeps BTC and does not borrow or provide liquidity.",
     }
@@ -254,7 +274,10 @@ def run_levered_strategy(
     debt = principal
     cash = 0.0
     fees_earned = 0.0
+    cash_fees = 0.0
     swap_costs = 0.0
+    btc_bought = 0.0
+    btc_liquidated = 0.0
     gas_costs = config.gas_entry_usd
     lp = _open_lp(principal, start_vol, config)
     swap_costs += float(lp["swap_cost"])
@@ -288,54 +311,92 @@ def run_levered_strategy(
             debt = principal + accrued
 
             pos = value_position(liquidity, vol_price, lower, upper, fees0, fees1)
-            pool = _pool_for_day(frame, day)
+            pool = _pool_for_day(frame, day, config.pool_pair, config.fee_tier)
             fee_est = estimate_fee_income(
                 position_liquidity=liquidity,
                 pool_liquidity=0.0 if pool is None else float(pool["liquidity"] or 0.0),
                 pool_volume_usd=0.0 if pool is None else float(pool["volume_usd"]),
-                fee_tier=config.fee_tier,
+                fee_tier=config.fee_tier if pool is None else float(pool.get("fee_tier") or config.fee_tier),
                 in_range_flag=bool(pos["in_range"]),
                 simulated_apr=config.simulated_lp_apr,
                 position_value=float(pos["principal_value"]),
                 data_available=pool is not None and float(pool.get("volume_usd", 0.0)) > 0,
                 pool_tvl_usd=None if pool is None else float(pool.get("tvl_usd") or 0.0),
+                pool_fees_usd=None if pool is None else float(pool.get("fees_usd") or 0.0),
             )
             fee_labels.add(str(fee_est["label"]))
             day_fees = float(fee_est["fees_usd"])
             fees_earned += day_fees
+            cash_fees += day_fees
             fees1 += day_fees  # account fees in USDC terms for simulation cash
 
             if strategy == "REINVEST" and day_fees > 0:
                 reinvest_usd = day_fees * config.reinvest_pct
                 if btc_price > 0:
-                    btc_qty += reinvest_usd / btc_price
-                    fees_earned -= reinvest_usd
+                    buy_cost = reinvest_usd * config.swap_fee_rate
+                    bought = max(0.0, reinvest_usd - buy_cost) / btc_price
+                    btc_qty += bought
+                    btc_bought += bought
+                    swap_costs += buy_cost
+                    cash_fees -= reinvest_usd
                     fees1 -= reinvest_usd
 
-            if strategy == "LOOP" and loops_done < config.loop_max_iterations:
-                coll = collateral_value(btc_qty, btc_price)
-                hf_now = health_factor(coll, config.liquidation_threshold, debt)
-                current_ltv_now = current_ltv(debt, coll)
-                if hf_now >= config.loop_min_health_factor and current_ltv_now < config.loop_max_ltv:
-                    extra_capacity = max(0.0, coll * min(config.ltv, config.loop_max_ltv) - debt)
-                    if extra_capacity > 100:
-                        extra_lp = _open_lp(extra_capacity, vol_price, config)
-                        principal += extra_capacity
-                        debt += extra_capacity
-                        liquidity += float(extra_lp["liquidity"])
-                        leftover0 += float(extra_lp["leftover_token0"])
-                        leftover_usdc += float(extra_lp["leftover_usdc"])
-                        swap_costs += float(extra_lp["swap_cost"])
-                        gas_costs += config.gas_entry_usd
-                        loops_done += 1
+            if strategy == "LOOP" and day_fees > 0 and btc_price > 0:
+                buy_cost = day_fees * config.swap_fee_rate
+                bought = max(0.0, day_fees - buy_cost) / btc_price
+                btc_qty += bought
+                btc_bought += bought
+                swap_costs += buy_cost
+                cash_fees -= day_fees
+                fees1 -= day_fees
+
+            if strategy == "LOOP":
+                while loops_done < config.loop_max_iterations:
+                    coll = collateral_value(btc_qty, btc_price)
+                    hf_now = health_factor(coll, config.liquidation_threshold, debt)
+                    current_ltv_now = current_ltv(debt, coll)
+                    target_ltv = min(config.ltv, config.loop_max_ltv)
+                    if hf_now < config.loop_min_health_factor or current_ltv_now >= target_ltv:
+                        break
+                    extra_capacity = max(0.0, coll * target_ltv - debt)
+                    if extra_capacity <= 100:
+                        break
+                    extra_lp = _open_lp(extra_capacity, vol_price, config)
+                    principal += extra_capacity
+                    debt += extra_capacity
+                    liquidity += float(extra_lp["liquidity"])
+                    leftover0 += float(extra_lp["leftover_token0"])
+                    leftover_usdc += float(extra_lp["leftover_usdc"])
+                    swap_costs += float(extra_lp["swap_cost"])
+                    gas_costs += config.gas_entry_usd
+                    loops_done += 1
 
         coll = collateral_value(btc_qty, btc_price)
         pos = value_position(liquidity, vol_price, lower, upper, 0.0, 0.0)
         hf = health_factor(coll, config.liquidation_threshold, debt)
-        if hf <= 1.0:
+        liquidation_guard = 0
+        while hf <= 1.0 and btc_qty > 0 and debt > 0 and liquidation_guard < 5:
+            event = apply_liquidation(
+                btc_qty,
+                btc_price,
+                principal,
+                accrued,
+                config.liquidation_threshold,
+                config.liquidation_bonus,
+            )
+            if not event["liquidated"]:
+                break
             liquidations += 1
+            btc_liquidated += float(event["btc_seized"])
+            btc_qty = float(event["btc_quantity"])
+            principal = float(event["principal"])
+            accrued = float(event["accrued_interest"])
+            debt = float(event["debt"])
+            coll = collateral_value(btc_qty, btc_price)
+            hf = health_factor(coll, config.liquidation_threshold, debt)
+            liquidation_guard += 1
         lp_value = float(pos["principal_value"]) + leftover0 * vol_price + leftover_usdc
-        equity = coll + lp_value + fees_earned + cash - debt
+        equity = coll + lp_value + cash_fees + cash - debt
         equity_path.append(equity)
         curve.append(
             {
@@ -349,12 +410,12 @@ def run_levered_strategy(
                 "accrued_interest": accrued,
                 "lp_value": lp_value,
                 "fees_earned": fees_earned,
+                "btc_quantity": btc_qty,
                 "health_factor": None if hf == float("inf") else hf,
                 "ltv": current_ltv(debt, coll),
                 "in_range": in_range(vol_price, lower, upper),
                 "equity": equity,
                 "risk_level": risk_level(hf),
-                "btc_quantity": btc_qty,
             }
         )
 
@@ -375,7 +436,7 @@ def run_levered_strategy(
         price_lower=lower,
         price_upper=upper,
         fees_token0=0.0,
-        fees_token1=fees_earned,
+        fees_token1=max(0.0, cash_fees),
         leftover_token0=leftover0,
         leftover_usdc=leftover_usdc,
         principal=principal,
@@ -411,7 +472,7 @@ def run_levered_strategy(
         remaining_principal=principal,
         accrued_interest=accrued,
         lp_principal_value=float(exit_result["unrealized_lp_value_before_exit"]),
-        fees_earned=fees_earned,
+        fees_earned=max(0.0, cash_fees),
         leftover_usdc=leftover_usdc,
         leftover_volatile_value=leftover0 * last_vol,
         gas_costs=gas_costs + config.gas_exit_usd,
@@ -422,12 +483,24 @@ def run_levered_strategy(
         realized=True,
         debt_repaid=float(exit_result["repayment_amount"]),
     )
+    pnl["gross_lp_income"] = fees_earned
+    pnl["fees_earned"] = fees_earned
 
     start_equity = initial_collateral
     total_return = (end_equity / start_equity) - 1.0 if start_equity else 0.0
     daily_rets = pd.Series(equity_path).pct_change().dropna().tolist()
-    last_liq = liquidation_snapshot(
-        btc_qty, last_btc, principal + accrued, config.liquidation_threshold, config.liquidation_bonus
+    last_liq = (
+        liquidation_snapshot(
+            btc_qty, last_btc, principal + accrued, config.liquidation_threshold, config.liquidation_bonus
+        )
+        if btc_qty > 0
+        else {
+            "btc_quantity": 0.0,
+            "health_factor": 0.0,
+            "risk_level": "Liquidation Zone",
+            "liquidatable": True,
+            "alert": True,
+        }
     )
 
     warnings = []
@@ -465,9 +538,16 @@ def run_levered_strategy(
         "liquidation_events": liquidations,
         "net_profit_loss": end_equity - start_equity,
         "fees_earned": fees_earned,
+        "cash_fees_remaining": max(0.0, cash_fees),
         "accrued_interest": accrued,
         "principal": principal,
         "final_btc_quantity": btc_qty,
+        "btc_bought": btc_bought,
+        "btc_liquidated": btc_liquidated,
+        "final_btc_after_loan": (
+            btc_qty + (cash_back / last_btc if released and last_btc else 0.0)
+        ),
+        "loan_cleared": released,
         "pnl": pnl,
         "exit": exit_result,
         "impermanent_loss": il,

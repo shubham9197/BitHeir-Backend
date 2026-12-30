@@ -139,6 +139,27 @@ def test_backtest_uses_exact_start_and_end_dates():
     assert result["window"]["days"] == 10
 
 
+def test_loop_buys_btc_with_income():
+    frame = _synthetic_market(days=40, btc_path="up")
+    result = run_backtest(
+        frame,
+        BacktestConfig(strategy="LOOP", duration_days=30, ltv=0.15, simulated_lp_apr=0.20, loop_max_iterations=4),
+    )
+    assert result["final_btc_quantity"] > 1.0
+    assert result["btc_bought"] > 0
+
+
+def test_crash_liquidation_reduces_btc():
+    frame = _synthetic_market(days=50, btc_path="crash")
+    result = run_backtest(
+        frame,
+        BacktestConfig(strategy="SINGLE", duration_days=40, ltv=0.70, simulated_lp_apr=0.01, fixed_borrow_apy=0.20),
+    )
+    assert result["liquidation_events"] >= 1
+    assert result["final_btc_quantity"] < 1.0
+    assert result["btc_liquidated"] > 0
+
+
 def test_backtest_single_date_uses_previous_day():
     frame = _synthetic_market(days=40)
     chosen = date(2024, 1, 15)

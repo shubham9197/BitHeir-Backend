@@ -17,7 +17,7 @@ class SimulationRequest(BaseModel):
     ltv: float = Field(0.15, ge=0, le=1)
     borrow_amount: float | None = Field(None, ge=0)
     borrow_apy: float = Field(0.05, ge=0, le=2)
-    use_historical_apy: bool = False
+    use_historical_apy: bool = True
     duration_days: int = Field(365, ge=1, le=4000)
     interest_method: Literal["simple", "daily_compound", "aave_apr"] = "daily_compound"
     start_date: date | None = None
@@ -38,9 +38,9 @@ class SimulationRequest(BaseModel):
     platform_fixed_fee: float = Field(0.0, ge=0)
     strategy: Literal["HOLD", "SINGLE", "REINVEST", "LOOP"] = "SINGLE"
     reinvest_pct: float = Field(0.50, ge=0, le=1)
-    loop_max_iterations: int = Field(3, ge=1, le=10)
+    loop_max_iterations: int = Field(8, ge=1, le=20)
     loop_min_health_factor: float = Field(2.0, ge=1)
-    loop_max_ltv: float = Field(0.35, ge=0, le=1)
+    loop_max_ltv: float = Field(0.50, ge=0, le=1)
     market_max_ltv: float | None = Field(None, ge=0, le=1)
     liquidation_threshold: float | None = Field(None, ge=0, le=1)
 
