@@ -10,6 +10,7 @@ import logging
 from datetime import date, datetime
 from typing import Any
 
+from pymongo import UpdateOne
 from pymongo.database import Database
 
 from app.config import get_settings
@@ -137,8 +138,8 @@ class UniswapDataService:
 
         inserted = 0
         now = datetime.utcnow()
-        for row in rows:
-            result = db.uniswap_pool_days.update_one(
+        ops = [
+            UpdateOne(
                 {
                     "pool_address": catalog["address"],
                     "bar_date": iso_date(row["bar_date"]),
@@ -165,8 +166,11 @@ class UniswapDataService:
                 },
                 upsert=True,
             )
-            if result.upserted_id is not None:
-                inserted += 1
+            for row in rows
+        ]
+        if ops:
+            result = db.uniswap_pool_days.bulk_write(ops, ordered=False)
+            inserted = int(result.upserted_count)
         stored = list(db.uniswap_pool_days.find({"pair": pair}))
         dates = [parse_date(r["bar_date"]) for r in stored]
         self._touch_coverage(

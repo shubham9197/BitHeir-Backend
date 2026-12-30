@@ -90,7 +90,9 @@ def upsert_price_bars(db: Database, asset: str, rows: list[dict[str, Any]]) -> i
 
 
 def latest_bar_date(db: Database, asset: str) -> date | None:
-    row = db.price_bars.find_one({"asset": asset}, sort=[("bar_date", -1)])
+    row = db.price_bars.find_one({"asset": asset, "label": "HISTORICAL"}, sort=[("bar_date", -1)])
+    if row is None:
+        row = db.price_bars.find_one({"asset": asset}, sort=[("bar_date", -1)])
     return None if row is None else parse_date(row["bar_date"])
 
 

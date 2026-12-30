@@ -31,13 +31,19 @@ class DataCollector:
         uni = self.uniswap.collect(db)
         aave = self.aave.collect(db)
         if btc.get("status") == "failed":
-            self.load_sample_prices(db, "BTC")
-            btc["sample_loaded"] = True
-            btc["label"] = "SAMPLE"
+            if db.price_bars.count_documents({"asset": "BTC", "label": "HISTORICAL"}):
+                btc["kept_existing_historical"] = True
+            else:
+                self.load_sample_prices(db, "BTC")
+                btc["sample_loaded"] = True
+                btc["label"] = "SAMPLE"
         if eth.get("status") == "failed":
-            self.load_sample_prices(db, "ETH")
-            eth["sample_loaded"] = True
-            eth["label"] = "SAMPLE"
+            if db.price_bars.count_documents({"asset": "ETH", "label": "HISTORICAL"}):
+                eth["kept_existing_historical"] = True
+            else:
+                self.load_sample_prices(db, "ETH")
+                eth["sample_loaded"] = True
+                eth["label"] = "SAMPLE"
         return {"btc": btc, "eth": eth, "uniswap": uni, "aave": aave, "coverage": self.coverage(db)}
 
     def coverage(self, db: Database) -> list[dict[str, Any]]:

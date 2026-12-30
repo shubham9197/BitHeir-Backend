@@ -148,13 +148,12 @@ class AaveDataService:
         }
 
     def collect(self, db: Database, assumed_apy: float = 0.05) -> dict[str, Any]:
-        live = self.fetch_live_usdc_rate()
         end = date.today()
         start = end - timedelta(days=3650)
         assumed = self.seed_assumed_rates(db, start, end, assumed_apy=assumed_apy)
         return {
             "market": self.market_config(),
-            "live_snapshot": live,
+            "live_snapshot": None,
             "rates": assumed,
         }
 
