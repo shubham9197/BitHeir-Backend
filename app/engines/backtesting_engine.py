@@ -112,17 +112,31 @@ def _slice_market(frame: MarketFrame, config: BacktestConfig) -> pd.DataFrame:
     df = frame.bars.copy()
     df["bar_date"] = pd.to_datetime(df["bar_date"]).dt.date
     df = df.sort_values("bar_date").drop_duplicates("bar_date")
+    full = df
+    if config.start_date and config.end_date and config.start_date > config.end_date:
+        raise ValidationError("Start date must be on or before end date.")
     if config.start_date:
         df = df[df["bar_date"] >= config.start_date]
     if config.end_date:
         df = df[df["bar_date"] <= config.end_date]
-    if config.duration_days and len(df) > config.duration_days + 1:
-        # Default to the most recent window so a 1-year run uses current history,
-        # not the oldest available year.
-        if config.start_date is None:
+    if (config.start_date or config.end_date) and len(df) == 1:
+        # A single selected date still needs the previous day so the backtest can
+        # measure the change into that date.
+        selected = df.iloc[0]["bar_date"]
+        previous = full[full["bar_date"] < selected]
+        if not previous.empty:
+            df = pd.concat([previous.tail(1), df], ignore_index=True)
+    elif config.start_date is None and config.end_date is None:
+        if config.duration_days and len(df) > config.duration_days + 1:
+            # Default to the most recent window so a 1-year run uses current history,
+            # not the oldest available year.
             df = df.iloc[-(config.duration_days + 1) :]
-        else:
+    elif config.start_date and config.end_date is None:
+        if config.duration_days and len(df) > config.duration_days + 1:
             df = df.iloc[: config.duration_days + 1]
+    elif config.end_date and config.start_date is None:
+        if config.duration_days and len(df) > config.duration_days + 1:
+            df = df.iloc[-(config.duration_days + 1) :]
     if len(df) < 2:
         raise ValidationError("Not enough historical bars for the selected window.")
     return df.reset_index(drop=True)

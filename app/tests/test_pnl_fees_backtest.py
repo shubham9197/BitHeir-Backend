@@ -124,3 +124,28 @@ def test_backtest_is_deterministic():
     b = run_backtest(frame, cfg)
     assert a["end_equity"] == b["end_equity"]
     assert a["fees_earned"] == b["fees_earned"]
+
+
+def test_backtest_uses_exact_start_and_end_dates():
+    frame = _synthetic_market(days=40)
+    start = date(2024, 1, 10)
+    end = date(2024, 1, 20)
+    result = run_backtest(
+        frame,
+        BacktestConfig(strategy="HOLD", duration_days=365, start_date=start, end_date=end),
+    )
+    assert result["window"]["start"] == "2024-01-10"
+    assert result["window"]["end"] == "2024-01-20"
+    assert result["window"]["days"] == 10
+
+
+def test_backtest_single_date_uses_previous_day():
+    frame = _synthetic_market(days=40)
+    chosen = date(2024, 1, 15)
+    result = run_backtest(
+        frame,
+        BacktestConfig(strategy="HOLD", duration_days=1, start_date=chosen, end_date=chosen),
+    )
+    assert result["window"]["start"] == "2024-01-14"
+    assert result["window"]["end"] == "2024-01-15"
+    assert result["window"]["days"] == 1
